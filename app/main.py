@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -15,6 +16,8 @@ from .models import (
     BondLotEarliestDateUpdate,
     ConfirmationRequest,
     DeliveryBatchCreate,
+    PledgeRegistrationRequest,
+    PledgeReleaseRequest,
 )
 
 
@@ -26,7 +29,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="Treasury Futures Bond Delivery Ledger",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "Offline API for allocating splittable bond lots to treasury-futures "
         "delivery batches. All money is integer cents; no floating point."
@@ -44,13 +47,18 @@ async def api_error_handler(_: Request, exc: service.ApiError) -> JSONResponse:
 async def validation_error_handler(
     _: Request, exc: RequestValidationError
 ) -> JSONResponse:
+    # Pydantic can place raw exception objects (e.g. a ValueError) inside the
+    # ``ctx`` of an error; coerce them to strings so the body is JSON-safe.
+    safe_errors = json.loads(
+        json.dumps(exc.errors(), default=lambda obj: str(obj))
+    )
     return JSONResponse(
         status_code=422,
         content={
             "error": {
                 "code": "invalid_request",
                 "message": "the request body or parameters are invalid",
-                "details": {"errors": exc.errors()},
+                "details": {"errors": safe_errors},
             }
         },
     )
@@ -136,3 +144,33 @@ def get_issuances() -> list[dict[str, Any]]:
 def get_issuance(issuance_id: str) -> dict[str, Any]:
     with db.connection() as conn:
         return service.get_issuance(conn, issuance_id)
+
+
+@app.post("/pledges", status_code=201, tags=["pledges"])
+def register_pledge(payload: PledgeRegistrationRequest):
+    with db.connection() as conn, db.write_transaction(conn):
+        receipt, replayed = service.register_pledge(conn, payload)
+    response = JSONResponse(status_code=200 if replayed else 201, content=receipt)
+    response.headers["X-Idempotent-Replay"] = "true" if replayed else "false"
+    return response
+
+
+@app.post("/pledges/release", status_code=201, tags=["pledges"])
+def release_pledge(payload: PledgeReleaseRequest):
+    with db.connection() as conn, db.write_transaction(conn):
+        receipt, replayed = service.release_pledge(conn, payload)
+    response = JSONResponse(status_code=200 if replayed else 201, content=receipt)
+    response.headers["X-Idempotent-Replay"] = "true" if replayed else "false"
+    return response
+
+
+@app.get("/pledges", tags=["pledges"])
+def list_pledges() -> list[dict[str, Any]]:
+    with db.connection() as conn:
+        return service.list_pledges(conn)
+
+
+@app.get("/pledges/{pledge_no}", tags=["pledges"])
+def get_pledge(pledge_no: str) -> dict[str, Any]:
+    with db.connection() as conn:
+        return service.get_pledge(conn, pledge_no)

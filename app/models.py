@@ -65,6 +65,30 @@ class DeliveryBatchCreate(BaseModel):
         return cleaned
 
 
+class PledgeRegistrationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pledge_no: CodeStr
+    bond_lot_code: CodeStr
+    lots: StrictInt = Field(gt=0)
+
+    @field_validator("pledge_no", "bond_lot_code")
+    @classmethod
+    def clean_text(cls, value: str) -> str:
+        return _clean(value)
+
+
+class PledgeReleaseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pledge_no: CodeStr
+
+    @field_validator("pledge_no")
+    @classmethod
+    def clean_text(cls, value: str) -> str:
+        return _clean(value)
+
+
 class ConfirmationAllocation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

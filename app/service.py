@@ -10,7 +10,7 @@ from datetime import date, datetime, timezone
 from typing import Any, Iterable
 
 from . import optimizer
-from .models import ConfirmationRequest
+from .models import ConfirmationRequest, PledgeRegistrationRequest, PledgeReleaseRequest
 
 
 class ApiError(Exception):
@@ -83,12 +83,15 @@ def _batch_costs(conn: sqlite3.Connection, code: str) -> dict[str, int]:
 
 
 def lot_payload(row: sqlite3.Row) -> dict[str, Any]:
+    pledged_lots = row["pledged_lots"] if "pledged_lots" in row.keys() else 0
     return {
         "code": row["code"],
         "bond_type": row["bond_type"],
         "lots": row["lots"],
         "issued_lots": row["issued_lots"],
+        "pledged_lots": pledged_lots,
         "remaining_lots": row["lots"] - row["issued_lots"],
+        "available_lots": row["lots"] - row["issued_lots"] - pledged_lots,
         "earliest_delivery_date": row["earliest_delivery_date"],
         "created_at": row["created_at"],
     }
@@ -211,7 +214,9 @@ def _build_inputs(
         optimizer.Lot(
             code=row["code"],
             bond_type=row["bond_type"],
-            lots=row["lots"] - row["issued_lots"],
+            # Pledged surplus lots are locked and never participate in trials
+            # or issuance allocations until the pledge is released.
+            lots=row["lots"] - row["issued_lots"] - row["pledged_lots"],
             earliest_delivery_date=date.fromisoformat(row["earliest_delivery_date"]),
         )
         for row in conn.execute("SELECT * FROM bond_lots ORDER BY code").fetchall()
@@ -657,3 +662,298 @@ def get_issuance(conn: sqlite3.Connection, issuance_id: str) -> dict[str, Any]:
             {"issuance_id": issuance_id},
         )
     return json.loads(row["response_json"])
+
+
+# ---------------------------------------------------------------------------
+# Pledges (surplus bond lots locked as collateral)
+# ---------------------------------------------------------------------------
+
+
+def _pledge_canonical(payload: PledgeRegistrationRequest) -> dict[str, Any]:
+    return {
+        "pledge_no": payload.pledge_no,
+        "bond_lot_code": payload.bond_lot_code,
+        "lots": payload.lots,
+    }
+
+
+def _pledge_request_key(pledge_no: str) -> str:
+    return "pledge:client:" + pledge_no
+
+
+def _pledge_body_key(canonical: dict[str, Any]) -> str:
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _delivery_vector(
+    plans: list[optimizer.BatchPlan],
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "batch_code": plan.batch.code,
+            "delivery_date": plan.batch.delivery_date.isoformat(),
+            "required_lots": plan.batch.required_lots,
+            "optimal_deliverable_lots": plan.allocated_lots,
+            "shortfall_lots": plan.shortfall_lots,
+        }
+        for plan in plans
+    ]
+
+
+def _pending_optimizer_inputs(
+    conn: sqlite3.Connection,
+) -> tuple[list[optimizer.Lot], list[optimizer.Batch], list[sqlite3.Row]]:
+    pending_rows = _pending_batch_rows(conn)
+    lots, batches = _build_inputs(conn, pending_rows)
+    return lots, batches, pending_rows
+
+
+def register_pledge(
+    conn: sqlite3.Connection, payload: PledgeRegistrationRequest
+) -> tuple[dict[str, Any], bool]:
+    """Book a pledge of surplus bond lots.
+
+    The pledge is accepted only when removing the requested lots from the
+    current ledger leaves every pending batch's optimal deliverable quantity
+    unchanged (the original allocation rules are applied to the ledger as it
+    stands at booking time).  Returns ``(receipt, replayed)``; any rejection
+    raises :class:`ApiError` and writes nothing.
+    """
+
+    canonical = _pledge_canonical(payload)
+    request_key = _pledge_request_key(payload.pledge_no)
+    body_key = _pledge_body_key(canonical)
+
+    existing = conn.execute(
+        "SELECT * FROM pledges WHERE pledge_no = ? OR request_key = ? OR body_key = ?",
+        (payload.pledge_no, request_key, body_key),
+    ).fetchone()
+    if existing is not None:
+        if existing["body_key"] == body_key:
+            # Resending the exact original request replays the first receipt.
+            return json.loads(existing["response_json"]), True
+        raise ApiError(
+            409,
+            "pledge_no_reused",
+            "the pledge number was already registered with different content",
+            {"pledge_no": payload.pledge_no, "pledge_id": existing["id"]},
+        )
+
+    lot_row = _lot_row(conn, payload.bond_lot_code)
+    available_lots = (
+        lot_row["lots"] - lot_row["issued_lots"] - lot_row["pledged_lots"]
+    )
+    if payload.lots > available_lots:
+        raise ApiError(
+            409,
+            "insufficient_pledge_surplus",
+            "the bond lot does not have enough unissued, unpledged surplus lots",
+            {
+                "bond_lot_code": payload.bond_lot_code,
+                "requested_lots": payload.lots,
+                "available_lots": available_lots,
+            },
+        )
+
+    # Compare the optimal deliverable vector of every pending batch before and
+    # after hypothetically removing the pledged lots, using the current ledger.
+    lots_before, batches, _ = _pending_optimizer_inputs(conn)
+    trial_before = optimizer.optimize(lots_before, batches)
+    vector_before = [plan.allocated_lots for plan in trial_before.plans]
+
+    lots_after = [
+        optimizer.Lot(
+            code=lot.code,
+            bond_type=lot.bond_type,
+            lots=(lot.lots - payload.lots)
+            if lot.code == payload.bond_lot_code
+            else lot.lots,
+            earliest_delivery_date=lot.earliest_delivery_date,
+        )
+        for lot in lots_before
+    ]
+    trial_after = optimizer.optimize(lots_after, batches)
+    vector_after = [plan.allocated_lots for plan in trial_after.plans]
+
+    if vector_before != vector_after:
+        affected_index = next(
+            index
+            for index, (before, after) in enumerate(zip(vector_before, vector_after))
+            if before != after
+        )
+        affected_plan = trial_after.plans[affected_index]
+        before_plan = trial_before.plans[affected_index]
+        raise ApiError(
+            409,
+            "pledge_reduces_delivery",
+            "pledging these lots would reduce the optimal deliverable lots of a "
+            "pending batch; the pledge was rejected and the ledger is unchanged",
+            {
+                "earliest_affected_batch": {
+                    "batch_code": affected_plan.batch.code,
+                    "delivery_date": affected_plan.batch.delivery_date.isoformat(),
+                    "required_lots": affected_plan.batch.required_lots,
+                    "before_lots": before_plan.allocated_lots,
+                    "after_lots": affected_plan.allocated_lots,
+                },
+                "before": _delivery_vector(trial_before.plans),
+                "after": _delivery_vector(trial_after.plans),
+            },
+        )
+
+    pledge_id = _new_id()
+    created_at = utc_now()
+    receipt = {
+        "pledge_id": pledge_id,
+        "pledge_no": payload.pledge_no,
+        "bond_lot_code": payload.bond_lot_code,
+        "lots": payload.lots,
+        "status": "active",
+        "created_at": created_at,
+        "ledger_at_booking": {
+            "before": _delivery_vector(trial_before.plans),
+            "after": _delivery_vector(trial_after.plans),
+        },
+    }
+    response_json = json.dumps(receipt, ensure_ascii=False, sort_keys=True)
+
+    try:
+        conn.execute(
+            "INSERT INTO pledges "
+            "(id, pledge_no, request_key, body_key, request_json, response_json, "
+            " bond_lot_code, lots, status, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)",
+            (
+                pledge_id,
+                payload.pledge_no,
+                request_key,
+                body_key,
+                json.dumps(canonical, sort_keys=True),
+                response_json,
+                payload.bond_lot_code,
+                payload.lots,
+                created_at,
+            ),
+        )
+    except sqlite3.IntegrityError:
+        # A concurrent writer won the pledge number first.
+        existing = conn.execute(
+            "SELECT * FROM pledges WHERE pledge_no = ?", (payload.pledge_no,)
+        ).fetchone()
+        if existing is not None and existing["body_key"] == body_key:
+            return json.loads(existing["response_json"]), True
+        raise ApiError(
+            409,
+            "pledge_no_reused",
+            "the pledge number was already registered with different content",
+            {"pledge_no": payload.pledge_no},
+        )
+
+    conn.execute(
+        "UPDATE bond_lots SET pledged_lots = pledged_lots + ? WHERE code = ?",
+        (payload.lots, payload.bond_lot_code),
+    )
+    return json.loads(response_json), False
+
+
+def release_pledge(
+    conn: sqlite3.Connection, payload: PledgeReleaseRequest
+) -> tuple[dict[str, Any], bool]:
+    """Release a whole pledge by its pledge number.
+
+    Releasing the same pledge number again is idempotent: it returns the
+    original release receipt and frees the lots only once.
+    """
+
+    row = conn.execute(
+        "SELECT * FROM pledges WHERE pledge_no = ?", (payload.pledge_no,)
+    ).fetchone()
+    if row is None:
+        raise ApiError(
+            404,
+            "unknown_pledge",
+            f"pledge {payload.pledge_no!r} does not exist",
+            {"pledge_no": payload.pledge_no},
+        )
+
+    request_key = "pledge-release:" + payload.pledge_no
+    prior_release = conn.execute(
+        "SELECT response_json FROM pledge_releases WHERE request_key = ?",
+        (request_key,),
+    ).fetchone()
+    if prior_release is not None:
+        return json.loads(prior_release["response_json"]), True
+
+    if row["status"] != "active":
+        # Defensive: a released row without a release record should not happen.
+        raise ApiError(
+            409,
+            "pledge_already_released",
+            "the pledge has already been released",
+            {"pledge_no": payload.pledge_no},
+        )
+
+    released_at = utc_now()
+    receipt = {
+        "release_id": _new_id(),
+        "pledge_id": row["id"],
+        "pledge_no": row["pledge_no"],
+        "bond_lot_code": row["bond_lot_code"],
+        "released_lots": row["lots"],
+        "status": "released",
+        "released_at": released_at,
+    }
+    response_json = json.dumps(receipt, ensure_ascii=False, sort_keys=True)
+
+    conn.execute(
+        "UPDATE pledges SET status = 'released', released_at = ? WHERE id = ?",
+        (released_at, row["id"]),
+    )
+    conn.execute(
+        "UPDATE bond_lots SET pledged_lots = pledged_lots - ? WHERE code = ?",
+        (row["lots"], row["bond_lot_code"]),
+    )
+    conn.execute(
+        "INSERT INTO pledge_releases "
+        "(pledge_no, pledge_id, request_key, response_json, released_at) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (
+            row["pledge_no"],
+            row["id"],
+            request_key,
+            response_json,
+            released_at,
+        ),
+    )
+    return json.loads(response_json), False
+
+
+def _pledge_view(row: sqlite3.Row) -> dict[str, Any]:
+    receipt = json.loads(row["response_json"])
+    # The stored registration receipt is kept immutable; the current lifecycle
+    # state is overlaid so reads reflect releases after the fact.
+    receipt["status"] = row["status"]
+    receipt["released_at"] = row["released_at"]
+    return receipt
+
+
+def list_pledges(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM pledges ORDER BY created_at, id"
+    ).fetchall()
+    return [_pledge_view(row) for row in rows]
+
+
+def get_pledge(conn: sqlite3.Connection, pledge_no: str) -> dict[str, Any]:
+    row = conn.execute(
+        "SELECT * FROM pledges WHERE pledge_no = ?", (pledge_no,)
+    ).fetchone()
+    if row is None:
+        raise ApiError(
+            404,
+            "unknown_pledge",
+            f"pledge {pledge_no!r} does not exist",
+            {"pledge_no": pledge_no},
+        )
+    return _pledge_view(row)

@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS bond_lots (
     lots INTEGER NOT NULL CHECK (lots > 0),
     issued_lots INTEGER NOT NULL DEFAULT 0
         CHECK (issued_lots >= 0 AND issued_lots <= lots),
+    pledged_lots INTEGER NOT NULL DEFAULT 0
+        CHECK (pledged_lots >= 0 AND issued_lots + pledged_lots <= lots),
     earliest_delivery_date TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
@@ -70,7 +72,48 @@ CREATE INDEX IF NOT EXISTS idx_issuance_alloc_lot
 
 CREATE INDEX IF NOT EXISTS idx_batches_status_date
     ON delivery_batches(status, delivery_date, code);
+
+CREATE TABLE IF NOT EXISTS pledges (
+    id TEXT PRIMARY KEY,
+    pledge_no TEXT NOT NULL UNIQUE,
+    request_key TEXT NOT NULL UNIQUE,
+    body_key TEXT NOT NULL UNIQUE,
+    request_json TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    bond_lot_code TEXT NOT NULL REFERENCES bond_lots(code),
+    lots INTEGER NOT NULL CHECK (lots > 0),
+    status TEXT NOT NULL DEFAULT 'active'
+        CHECK (status IN ('active', 'released')),
+    created_at TEXT NOT NULL,
+    released_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_pledges_lot ON pledges(bond_lot_code);
+
+CREATE TABLE IF NOT EXISTS pledge_releases (
+    pledge_no TEXT PRIMARY KEY REFERENCES pledges(pledge_no),
+    pledge_id TEXT NOT NULL REFERENCES pledges(id),
+    request_key TEXT NOT NULL UNIQUE,
+    response_json TEXT NOT NULL,
+    released_at TEXT NOT NULL
+);
 """
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Apply small additive migrations to databases created by older versions."""
+
+    columns = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(bond_lots)").fetchall()
+    }
+    if "pledged_lots" not in columns:
+        # SQLite cannot add a CHECK constraint via ALTER TABLE; the invariant
+        # ``issued + pledged <= lots`` is enforced in the service layer and is
+        # part of the schema for freshly created databases.
+        conn.execute(
+            "ALTER TABLE bond_lots ADD COLUMN pledged_lots INTEGER NOT NULL DEFAULT 0"
+        )
 
 
 def database_path() -> str:
@@ -124,3 +167,4 @@ def write_transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
 def init_db(path: str | None = None) -> None:
     with connection(path) as conn:
         conn.executescript(SCHEMA)
+        _migrate(conn)

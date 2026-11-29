@@ -35,6 +35,43 @@ point anywhere.
 * Resending the same confirmation returns the original receipt and posts
   nothing new.
 
+### Pledges of surplus bond lots
+
+A seller may lock surplus (still unissued) bond lots as collateral.
+
+* `POST /pledges` books one pledge identified by a client `pledge_no`, against
+  one `bond_lot_code`, for a positive integer number of `lots`.
+* At booking time the service applies the original allocation rules to the
+  ledger **as it currently stands** and compares the optimal deliverable lots
+  of every pending batch before and after hypothetically deducting the pledged
+  lots. A pledge is registered only when **every pending batch keeps the same
+  optimal deliverable quantity**; the allocation detail and total cost are
+  allowed to change.
+  * When the lot does not have enough unissued, unpledged surplus lots the
+    request is rejected with `insufficient_pledge_surplus` and the error
+    details name the bond lot.
+  * When the deduction would lower a batch's deliverable lots the request is
+    rejected with `pledge_reduces_delivery`; the details name the **earliest
+    affected batch** (processing order: delivery date, then batch code) and
+    include the full before/after vectors. Both rejection kinds roll back and
+    leave the ledger untouched.
+* While a pledge trial is in flight there is no locking: bond issuance
+  (发券) and earliest-delivery-date corrections (改期) keep posting. Every
+  pledge request re-runs the comparison against the current ledger, so a
+  ledger change is always re-checked on the new book.
+* Pledged lots are deducted from every trial allocation and every confirmed
+  issuance (`available_lots = lots - issued_lots - pledged_lots`). They only
+  become usable again after release.
+* `POST /pledges/release` releases a **whole** pledge by `pledge_no`. The
+  release is idempotent: resending it returns the original release receipt and
+  frees the lots only once.
+* Pledge registration is idempotent on `pledge_no`: resending the exact
+  original request returns the first receipt (`X-Idempotent-Replay: true`);
+  reusing the same `pledge_no` with a different lot or quantity is rejected
+  with `pledge_no_reused` and books nothing.
+* Pledge state lives in the same SQLite database. After a restart the service
+  keeps allocating with the still-pledged lots deducted.
+
 Two scope decisions worth stating explicitly:
 
 * The optimality check at posting time is evaluated against **all currently
@@ -99,6 +136,10 @@ python3 -m pytest -q
 | POST | `/issuances` | confirm and post one batch issuance |
 | GET | `/issuances` | list posted issuances |
 | GET | `/issuances/{id}` | read one receipt |
+| POST | `/pledges` | register a pledge of surplus bond lots |
+| POST | `/pledges/release` | release a whole pledge by pledge number (idempotent) |
+| GET | `/pledges` | list pledges with their current status |
+| GET | `/pledges/{pledge_no}` | read one pledge |
 
 ### Example: create a bond lot
 
@@ -191,6 +232,58 @@ Errors are returned as:
 
 Nothing is written to the ledger when a confirmation is rejected.
 
+### Example: register a pledge
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/pledges \
+  -H 'Content-Type: application/json' \
+  -d '{
+        "pledge_no": "pledge-2026-0001",
+        "bond_lot_code": "LOT-2303-A",
+        "lots": 2
+      }'
+```
+
+A first booking returns **201**; resending the identical body returns **200**
+with the same receipt and `X-Idempotent-Replay: true`. The receipt snapshots
+the deliverable vector used for the safety check:
+
+```json
+{
+  "pledge_id": "…",
+  "pledge_no": "pledge-2026-0001",
+  "bond_lot_code": "LOT-2303-A",
+  "lots": 2,
+  "status": "active",
+  "created_at": "2026-11-29T…",
+  "ledger_at_booking": {
+    "before": [ {"batch_code": "BATCH-2603-1", "delivery_date": "2026-03-15",
+                 "required_lots": 5, "optimal_deliverable_lots": 5,
+                 "shortfall_lots": 0} ],
+    "after":  [ {"batch_code": "BATCH-2603-1", "delivery_date": "2026-03-15",
+                 "required_lots": 5, "optimal_deliverable_lots": 5,
+                 "shortfall_lots": 0} ]
+  }
+}
+```
+
+### Example: release a pledge
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/pledges/release \
+  -H 'Content-Type: application/json' \
+  -d '{"pledge_no": "pledge-2026-0001"}'
+```
+
+The first release returns **201** and frees the lots; sending the same request
+again returns **200**, the identical receipt, and changes nothing.
+
+```bash
+# inspect pledge status and the bond lot's available (unpledged) lots
+curl -s http://127.0.0.1:8000/pledges/pledge-2026-0001
+curl -s http://127.0.0.1:8000/bond-lots
+```
+
 ## Error codes
 
 | HTTP | code | meaning |
@@ -209,6 +302,11 @@ Nothing is written to the ledger when a confirmation is rejected.
 | 409 | `allocation_shortfall` / `exceeds_required_lots` | allocation does not equal the required lots |
 | 409 | `batch_shortfall` | the ledger cannot cover the batch under an optimal plan |
 | 409 | `no_optimal_plan_contains_allocation` | the allocation is valid but not part of any optimal plan |
+| 404 | `unknown_pledge` | the pledge number does not exist |
+| 409 | `pledge_no_reused` | the pledge number was already registered with different content |
+| 409 | `insufficient_pledge_surplus` | not enough unissued, unpledged surplus lots on the bond lot |
+| 409 | `pledge_reduces_delivery` | the pledge would lower a pending batch's optimal deliverable lots |
+| 409 | `pledge_already_released` | the pledge is already released |
 | 422 | `invalid_request` | schema validation failed |
 
 Every rejected confirmation leaves the ledger untouched: the transaction is
@@ -220,6 +318,12 @@ rolled back before any write.
 it: it creates lots and batches, runs a trial, posts and replays an issuance,
 corrects a lot's earliest delivery date, shows a rejected non-optimal
 confirmation, posts the second batch and prints the final ledger.
+
+`scripts/demo-pledges.sh` exercises the pledge lifecycle against the same
+seed data: a safe pledge is booked and shown in trials, an over-large pledge
+is rejected (insufficient surplus), a delivery-reducing pledge is rejected
+with the earliest affected batch named, the release is posted and replayed,
+and a same-number/different-content registration is refused.
 
 ```bash
 docker compose down -v && docker compose up --build -d

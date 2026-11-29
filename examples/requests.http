@@ -101,3 +101,70 @@ GET http://127.0.0.1:8000/bond-lots
 ###
 
 GET http://127.0.0.1:8000/delivery-batches
+
+### Register a pledge of surplus bond lots (positive integer lots)
+
+POST http://127.0.0.1:8000/pledges
+Content-Type: application/json
+
+{
+  "pledge_no": "pledge-2026-0001",
+  "bond_lot_code": "LOT-2305-C",
+  "lots": 1
+}
+
+### Re-sending the exact same pledge returns the first receipt (idempotent)
+
+POST http://127.0.0.1:8000/pledges
+Content-Type: application/json
+
+{
+  "pledge_no": "pledge-2026-0001",
+  "bond_lot_code": "LOT-2305-C",
+  "lots": 1
+}
+
+### Reusing the same pledge number with changed content is rejected
+
+POST http://127.0.0.1:8000/pledges
+Content-Type: application/json
+
+{
+  "pledge_no": "pledge-2026-0001",
+  "bond_lot_code": "LOT-2303-A",
+  "lots": 1
+}
+
+### Pledged lots are deducted from the trial allocation
+
+POST http://127.0.0.1:8000/trials
+
+###
+
+GET http://127.0.0.1:8000/pledges
+
+###
+
+GET http://127.0.0.1:8000/pledges/pledge-2026-0001
+
+### Release the whole pledge by pledge number
+
+POST http://127.0.0.1:8000/pledges/release
+Content-Type: application/json
+
+{
+  "pledge_no": "pledge-2026-0001"
+}
+
+### Re-sending the release frees the lots only once (same receipt)
+
+POST http://127.0.0.1:8000/pledges/release
+Content-Type: application/json
+
+{
+  "pledge_no": "pledge-2026-0001"
+}
+
+### The lots are available for allocation again
+
+POST http://127.0.0.1:8000/trials
