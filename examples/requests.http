@@ -1,0 +1,103 @@
+### Treasury-futures bond delivery ledger — raw HTTP examples
+### Run against `docker compose up` on http://127.0.0.1:8000
+
+GET http://127.0.0.1:8000/health
+
+###
+
+POST http://127.0.0.1:8000/bond-lots
+Content-Type: application/json
+
+{
+  "code": "LOT-2303-A",
+  "bond_type": "T2103",
+  "lots": 5,
+  "earliest_delivery_date": "2026-02-01"
+}
+
+###
+
+POST http://127.0.0.1:8000/bond-lots
+Content-Type: application/json
+
+{
+  "code": "LOT-2305-B",
+  "bond_type": "T2105",
+  "lots": 4,
+  "earliest_delivery_date": "2026-03-01"
+}
+
+###
+
+POST http://127.0.0.1:8000/bond-lots
+Content-Type: application/json
+
+{
+  "code": "LOT-2305-C",
+  "bond_type": "T2105",
+  "lots": 3,
+  "earliest_delivery_date": "2026-06-01"
+}
+
+###
+
+POST http://127.0.0.1:8000/delivery-batches
+Content-Type: application/json
+
+{
+  "code": "BATCH-2603-1",
+  "delivery_date": "2026-03-15",
+  "required_lots": 5,
+  "costs_cents_per_lot": {"T2103": 120, "T2105": 90}
+}
+
+###
+
+POST http://127.0.0.1:8000/delivery-batches
+Content-Type: application/json
+
+{
+  "code": "BATCH-2603-2",
+  "delivery_date": "2026-03-20",
+  "required_lots": 4,
+  "costs_cents_per_lot": {"T2103": 110, "T2105": 100}
+}
+
+###
+
+POST http://127.0.0.1:8000/trials
+
+###
+
+PATCH http://127.0.0.1:8000/bond-lots/LOT-2305-C/earliest-delivery-date
+Content-Type: application/json
+
+{
+  "earliest_delivery_date": "2026-03-20"
+}
+
+###
+
+POST http://127.0.0.1:8000/issuances
+Content-Type: application/json
+
+{
+  "batch_code": "BATCH-2603-1",
+  "allocations": [
+    {"bond_lot_code": "LOT-2303-A", "lots": 1},
+    {"bond_lot_code": "LOT-2305-B", "lots": 4}
+  ],
+  "request_id": "confirm-2603-1"
+}
+
+###
+
+GET http://127.0.0.1:8000/issuances
+
+###
+
+GET http://127.0.0.1:8000/bond-lots
+
+###
+
+GET http://127.0.0.1:8000/delivery-batches
